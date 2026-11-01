@@ -41,7 +41,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@300;400;500;700;800;900&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4"></script>
   <style>
     html{color-scheme:dark}
     :root{
@@ -7334,16 +7334,16 @@ function parseMoneyInput(value) {
                 canvas.height = height;
                 const ctx = canvas.getContext('2d');
                 if (!ctx) {
-                  resolve(String(reader.result || fallbackDataUrl));
+                  resolve(fallbackDataUrl || null);
                   return;
                 }
                 ctx.drawImage(img, 0, 0, width, height);
                 resolve(canvas.toDataURL('image/jpeg', 0.86));
               } catch (error) {
-                resolve(String(reader.result || fallbackDataUrl));
+                resolve(fallbackDataUrl || null);
               }
             };
-            img.onerror = () => resolve(String(reader.result || fallbackDataUrl));
+            img.onerror = () => resolve(fallbackDataUrl || null);
             img.src = String(reader.result || fallbackDataUrl);
           };
           reader.onerror = () => resolve(fallbackDataUrl);
@@ -12290,28 +12290,25 @@ function renderCalendarView() {
             const file = els.profileAvatarInput.files && els.profileAvatarInput.files[0];
             if (!file) return;
 
+            // فقط پیش‌نمایش؛ blob URL وارد state / localStorage / سرور نمی‌شود
             const previewUrl = URL.createObjectURL(file);
-            state.profile.avatar = previewUrl;
-            state.profile.avatarIndex = -1;
-            state.profile.avatarMode = 'upload';
-            syncProfileToUI();
+            const previewEls = [els.profileAvatarPreview, els.homeAvatarPreview].filter(Boolean);
+            previewEls.forEach(img => { img.src = previewUrl; });
 
             try {
-              const compressed = await compressProfileImage(file, defaultProfileAvatar);
-              state.profile.avatar = compressed || defaultProfileAvatar;
+              const compressed = await compressProfileImage(file, null);
+              if (!compressed || compressed.length > 400000) throw new Error('unusable image');
+              state.profile.avatar = compressed;
               state.profile.avatarIndex = -1;
               state.profile.avatarMode = 'upload';
-              syncProfileToUI();
-              persistProfile();
+              persistProfileAndSync();
             } catch (error) {
-              console.warn('Profile image compression failed:', error);
-              state.profile.avatar = defaultProfileAvatar;
-              state.profile.avatarIndex = -1;
-              state.profile.avatarMode = 'upload';
-              syncProfileToUI();
-              persistProfile();
+              console.warn('Profile image failed:', error);
+              syncProfileToUI(); // برگشت به عکس قبلی
+              alert('این عکس قابل استفاده نبود. لطفا عکس دیگری انتخاب کنید.');
             } finally {
               setTimeout(() => URL.revokeObjectURL(previewUrl), 0);
+              els.profileAvatarInput.value = ''; // اجازه‌ی انتخاب دوباره‌ی همان فایل
             }
           });
         }
@@ -12792,6 +12789,7 @@ function renderCalendarView() {
     let saveQueued             = false;
     let isSelfUpdate            = false; // ما الان save کردیم → realtime event بعدیش skip بشه
     let saveDebounce             = null;
+    let hasPendingSave           = false; // تغییر محلی که هنوز به سرور نرفته
     let pullDebounce              = null;
     let realtimeChannel            = null;
     let loadingSafetyTimer          = null;
@@ -12973,6 +12971,10 @@ function renderCalendarView() {
       if (event === 'INITIAL_SESSION') return;
       if (event === 'PASSWORD_RECOVERY') { recoveryMode = true; handleSession(session); return; }
       if (silentAuthOp && (event === 'SIGNED_IN' || event === 'USER_UPDATED')) return;
+      // برگشتن تب/اپ به حالت visible یا refresh توکن نباید دیتا را دوباره از سرور بخواند
+      // (روی موبایل بعد از انتخاب عکس از گالری باعث بازنویسی پروفایل با نسخه‌ی قدیمی می‌شد)
+      if (event === 'TOKEN_REFRESHED') return;
+      if (event === 'SIGNED_IN' && currentUser && session && session.user && session.user.id === currentUser.id) return;
       handleSession(session);
     });
 
@@ -13021,6 +13023,12 @@ function renderCalendarView() {
     ══════════════════════════════════════════════ */
     async function loadFromSupabase() {
       if (!currentUser || isLoading) return;
+      if (hasPendingSave) {
+        // تغییرات محلی ذخیره‌نشده داریم: اول آن‌ها را بفرست، روی آن‌ها pull نکن
+        clearTimeout(saveDebounce);
+        await saveToSupabase();
+        return;
+      }
       isLoading = true;
       clearTimeout(loadingSafetyTimer);
       // safety: بعد از ۱۵ ثانیه به هر حال isLoading رو آزاد کن
@@ -13063,6 +13071,7 @@ function renderCalendarView() {
           .upsert({ user_id: currentUser.id, data: snapshot, updated_at: new Date().toISOString() },
                   { onConflict: 'user_id' });
         if (error) throw error;
+        hasPendingSave = false;
         showSync('saved', '✅ ذخیره شد');
         // پرچم رو بعد از کمی نگه می‌داریم تا realtime event برسه و skip بشه
         setTimeout(() => { isSelfUpdate = false; }, 3000);
@@ -13130,6 +13139,7 @@ function renderCalendarView() {
       _origSetItem(key, value); // همیشه به localStorage می‌نویسیم
       if (isLoading) return;   // ← جلوی حلقه رو می‌گیره
       if (typeof key === 'string' && SYNCED_KEYS.indexOf(key) !== -1 && currentUser) {
+        hasPendingSave = true;
         clearTimeout(saveDebounce);
         saveDebounce = setTimeout(saveToSupabase, 1000);
       }
