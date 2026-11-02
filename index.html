@@ -13143,6 +13143,7 @@ function renderCalendarView() {
           await saveToSupabase();
         }
         const startCounter = localChangeCounter;
+        showSync('syncing', '⏳ در حال بارگذاری اطلاعات...');
         const { data, error } = await sb
           .from('user_data')
           .select('data')
@@ -13150,33 +13151,27 @@ function renderCalendarView() {
           .maybeSingle();
         if (error) throw error;
         const remote = data && data.data;
-        if (!remote || typeof remote !== 'object' || Object.keys(remote).length === 0) return;
-
-        // کاربر وسط دریافت چیزی عوض کرد؟ نتیجه‌ی سرور را دور بریز
+        // کاربر وسط دریافت چیزی عوض کرد؟ نتیجه‌ی سرور را دور بریز (تغییر کاربر ذخیره می‌شود)
         if (localChangeCounter !== startCounter || hasPendingSave || isSaving || window.__finoraBusy > 0) return;
 
-        let changed = false;
-        SYNCED_KEYS.forEach(k => {
-          if (k in remote && remote[k] !== null && remote[k] !== undefined &&
-              safeJSONStr(remote[k]) !== localStorage.getItem(k)) changed = true;
-        });
-        if (!changed) return;
-
-        showSync('syncing', '🔄 در حال به‌روزرسانی...');
         isLoading = true;
+        clearTimeout(loadingSafetyTimer);
+        loadingSafetyTimer = setTimeout(() => { isLoading = false; }, 15000);
         try {
-          applyRemoteState(remote);
+          if (remote && typeof remote === 'object' && Object.keys(remote).length > 0) {
+            applyRemoteState(remote);
+          }
           if (typeof window.reloadStateAndRender === 'function') {
             window.reloadStateAndRender();
-          } else if (typeof window.renderAll === 'function') {
-            window.renderAll();
           }
         } finally {
+          clearTimeout(loadingSafetyTimer);
           isLoading = false;
         }
-        showSync('saved', '✅ همگام‌سازی شد');
+        showSync('saved', '✅ اطلاعات بارگذاری شد');
       } catch (err) {
-        console.error('Sync error:', err);
+        console.error('Load error:', err);
+        showSync('error', '❌ خطا در بارگذاری اطلاعات');
       } finally {
         refreshing = false;
         if (refreshAgain) { refreshAgain = false; syncFromServer({ force: true }); }
