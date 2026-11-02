@@ -12291,6 +12291,7 @@ function renderCalendarView() {
             if (!file) return;
 
             // فقط پیش‌نمایش؛ blob URL وارد state / localStorage / سرور نمی‌شود
+            window.__finoraBusy = (window.__finoraBusy || 0) + 1;
             const previewUrl = URL.createObjectURL(file);
             const previewEls = [els.profileAvatarPreview, els.homeAvatarPreview].filter(Boolean);
             previewEls.forEach(img => { img.src = previewUrl; });
@@ -12309,6 +12310,7 @@ function renderCalendarView() {
             } finally {
               setTimeout(() => URL.revokeObjectURL(previewUrl), 0);
               els.profileAvatarInput.value = ''; // اجازه‌ی انتخاب دوباره‌ی همان فایل
+              window.__finoraBusy = Math.max(0, (window.__finoraBusy || 1) - 1);
             }
           });
         }
@@ -12790,6 +12792,10 @@ function renderCalendarView() {
     let isSelfUpdate            = false; // ما الان save کردیم → realtime event بعدیش skip بشه
     let saveDebounce             = null;
     let hasPendingSave           = false; // تغییر محلی که هنوز به سرور نرفته
+    let localChangeCounter       = 0;     // هر تغییر محلی واقعی این عدد را زیاد می‌کند
+    let refreshing               = false;
+    let refreshAgain             = false;
+    let lastRefreshAt            = 0;
     let pullDebounce              = null;
     let realtimeChannel            = null;
     let loadingSafetyTimer          = null;
@@ -13111,14 +13117,55 @@ function renderCalendarView() {
       // اگه خودمون این تغییر رو ایجاد کردیم، نادیده بگیر
       if (isSelfUpdate || isSaving || isLoading) return;
       clearTimeout(pullDebounce);
-      pullDebounce = setTimeout(async () => {
-        showSync('syncing', '🔄 دستگاه دیگری داده را تغییر داد...');
-        await loadFromSupabase();
-        // Same reasoning as in handleSession(): keep isLoading true while the
-        // reload/render runs so its internal re-persist doesn't schedule a
-        // needless (and loop-prone) save right back to Supabase.
+      pullDebounce = setTimeout(() => { syncFromServer({ force: true }); }, 500);
+    }
+
+    /* ══════════════════════════════════════════════
+       SAFE SYNC — هم برای realtime و هم برای برگشتن به اپ/تب
+       قانون‌ها:
+       ۱) اگه تغییر محلیِ ذخیره‌نشده داریم، اول اون رو می‌فرستیم.
+       ۲) اگه حین دریافت از سرور کاربر تغییری داد (یا داره عکس انتخاب می‌کنه)،
+          نتیجه‌ی سرور دور ریخته می‌شه و تغییر کاربر ذخیره می‌شه.
+       ۳) اگه داده‌ی سرور با محلی فرقی نداره، هیچ رندر مجددی انجام نمی‌شه.
+    ══════════════════════════════════════════════ */
+    async function syncFromServer(opts) {
+      const force = !!(opts && opts.force);
+      if (!currentUser || isLoading) return;
+      if (refreshing) { if (force) refreshAgain = true; return; }
+      if (window.__finoraBusy > 0) return;
+      const now = Date.now();
+      if (!force && now - lastRefreshAt < 1500) return;
+      lastRefreshAt = now;
+      refreshing = true;
+      try {
+        if (hasPendingSave || isSaving) {
+          clearTimeout(saveDebounce);
+          await saveToSupabase();
+        }
+        const startCounter = localChangeCounter;
+        const { data, error } = await sb
+          .from('user_data')
+          .select('data')
+          .eq('user_id', currentUser.id)
+          .maybeSingle();
+        if (error) throw error;
+        const remote = data && data.data;
+        if (!remote || typeof remote !== 'object' || Object.keys(remote).length === 0) return;
+
+        // کاربر وسط دریافت چیزی عوض کرد؟ نتیجه‌ی سرور را دور بریز
+        if (localChangeCounter !== startCounter || hasPendingSave || isSaving || window.__finoraBusy > 0) return;
+
+        let changed = false;
+        SYNCED_KEYS.forEach(k => {
+          if (k in remote && remote[k] !== null && remote[k] !== undefined &&
+              safeJSONStr(remote[k]) !== localStorage.getItem(k)) changed = true;
+        });
+        if (!changed) return;
+
+        showSync('syncing', '🔄 در حال به‌روزرسانی...');
         isLoading = true;
         try {
+          applyRemoteState(remote);
           if (typeof window.reloadStateAndRender === 'function') {
             window.reloadStateAndRender();
           } else if (typeof window.renderAll === 'function') {
@@ -13128,8 +13175,20 @@ function renderCalendarView() {
           isLoading = false;
         }
         showSync('saved', '✅ همگام‌سازی شد');
-      }, 500);
+      } catch (err) {
+        console.error('Sync error:', err);
+      } finally {
+        refreshing = false;
+        if (refreshAgain) { refreshAgain = false; syncFromServer({ force: true }); }
+      }
     }
+
+    // برگشتن به تب / اپ → آخرین تغییرات را بگیر (بدون اینکه تغییر محلی از بین برود)
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') syncFromServer();
+    });
+    window.addEventListener('focus', () => syncFromServer());
+    window.addEventListener('pageshow', () => syncFromServer());
 
     /* ══════════════════════════════════════════════
        HOOK localStorage.setItem
@@ -13140,6 +13199,7 @@ function renderCalendarView() {
       if (isLoading) return;   // ← جلوی حلقه رو می‌گیره
       if (typeof key === 'string' && SYNCED_KEYS.indexOf(key) !== -1 && currentUser) {
         hasPendingSave = true;
+        localChangeCounter++;
         clearTimeout(saveDebounce);
         saveDebounce = setTimeout(saveToSupabase, 1000);
       }
