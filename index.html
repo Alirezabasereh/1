@@ -4806,6 +4806,14 @@
 }
 .acct-total{display:flex;justify-content:space-between;align-items:center;padding:4px 6px 0;color:var(--muted);font-size:.85rem}
 .acct-total b{color:var(--text);font-size:.95rem}
+.acct-row > .acct-res{grid-column:1 / -1;display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 12px;padding-top:8px;border-top:1px dashed rgba(128,128,128,.25);font-size:.76rem;color:var(--muted)}
+.acct-res b{color:var(--text);font-weight:700}
+.goals-summary{display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px 14px;padding:10px 12px;margin-bottom:12px;border-radius:12px;font-size:.84rem;color:var(--muted);background:rgba(24,230,166,.07);border:1px solid rgba(24,230,166,.18)}
+.goals-summary[hidden]{display:none}
+.goals-summary b{color:var(--text)}
+.goal-actions{grid-template-columns:1fr auto;grid-auto-flow:row}
+.goal-actions .goal-acct{grid-column:1 / -1;order:-1;padding:11px 12px;font-size:.88rem}
+.goal-actions .add-btn.secondary{grid-column:1 / -1}
 .acct-transfers{margin-top:14px;display:grid;gap:8px}
 .acct-transfers[hidden]{display:none}
 .acct-transfers-title{font-size:.8rem;color:var(--muted);font-weight:700}
@@ -5842,6 +5850,7 @@ html body .acct-ico.has-logo{background:#fff;padding:2px;overflow:hidden;box-sha
               <i class="fa-solid fa-plus"></i><span>هدف جدید</span>
             </button>
           </div>
+          <div class="goals-summary" id="goalsSummary" hidden></div>
           <div class="goals-grid" id="goalsContainer"></div>
         </section>
 
@@ -7440,11 +7449,15 @@ function parseMoneyInput(value) {
           if (!raw || typeof raw !== 'object') continue;
           const target = parseMoneyInput(raw.target);
           if (!raw.title || !target) continue;
+          const oldSaved = parseMoneyInput(raw.saved);
+          const contribs = Array.isArray(raw.contribs)
+            ? raw.contribs.filter(c => c && Number(c.amount)).map(c => ({ id: String(c.id || uid()), amount: Number(c.amount), accountId: String(c.accountId || ''), createdAt: Number(c.createdAt) || 0, txId: c.txId ? String(c.txId) : '', note: c.note ? String(c.note) : '' }))
+            : (oldSaved > 0 ? [{ id: uid(), amount: oldSaved, accountId: '', createdAt: Number(raw.createdAt) || 0, txId: '', note: '' }] : []);
           result.push({
             id: String(raw.id || uid()),
             title: String(raw.title).trim(),
             target,
-            saved: parseMoneyInput(raw.saved),
+            saved: Math.max(0, contribs.reduce((s, c) => s + c.amount, 0)), contribs, spent: !!raw.spent, spentTxs: Array.isArray(raw.spentTxs) ? raw.spentTxs.map(String) : [],
             // deadline (Gregorian ISO day from the Shamsi picker) and createdAt used to be dropped here,
             // so goal dates vanished after a reload / cloud sync
             deadline: /^\d{4}-\d{2}-\d{2}$/.test(String(raw.deadline || '')) ? String(raw.deadline) : '',
@@ -9944,7 +9957,27 @@ function parseMoneyInput(value) {
         `).join('');
       }
 
+      function goalActionsHtml(goal, completed) {
+        const accOpts = state.accounts.length ? `<select class="select goal-acct" data-goal-acct="${goal.id}">` +
+          [`<option value="">👛 بدون حساب — ${formatMoney(Math.max(0, getAvailable('')))}</option>`].concat(state.accounts.map(a =>
+            `<option value="${a.id}"${(goal.lastAcc || defaultTxAccount()) === a.id ? ' selected' : ''}>${escapeHtml(a.icon)} ${escapeHtml(a.name)} — ${formatMoney(Math.max(0, getAvailable(a.id)))}</option>`)).join('') + '</select>' : '';
+        const done = '<div class="goal-done-badge"><i class="fa-solid fa-circle-check"></i> هدف تکمیل شد</div>';
+        if (completed) return done + `<button class="add-btn" type="button" data-spend-goal="${goal.id}">ثبت تراکنش هدف</button>`;
+        return `<div class="goal-actions">
+                <input class="input" type="number" data-goal-amount="${goal.id}" placeholder="مبلغ">
+                ${accOpts}
+                <button class="add-btn" type="button" data-add-to-goal="${goal.id}">اضافه کن</button>
+                ${goal.saved > 0 ? `<button class="add-btn secondary" type="button" data-withdraw-goal="${goal.id}">برداشت</button>` : ''}
+              </div>`;
+      }
+
       function renderGoals() {
+        const sumEl = document.getElementById('goalsSummary');
+        if (sumEl) {
+          const r = goalReservedTotal();
+          sumEl.hidden = !(r > 0);
+          if (r > 0) sumEl.innerHTML = `<span>کنار گذاشته‌شده: <b>${formatMoney(r)}</b></span><span>قابل خرج: <b>${formatMoney(getLiveBalance() - r)}</b></span>`;
+        }
         if (!state.goals.length) {
           els.goalsContainer.innerHTML = `
             <div class="empty-state">
@@ -9969,9 +10002,10 @@ function parseMoneyInput(value) {
         const monthlySurplus = Math.max(0, (recentIncome - recentExpense) / 3);
 
         els.goalsContainer.innerHTML = state.goals.map(goal => {
-          const pct = goal.target > 0 ? clamp(0, (goal.saved / goal.target) * 100, 100) : 0;
+          const gSaved = goal.spent ? goal.target : goal.saved;
+          const pct = goal.target > 0 ? clamp(0, (gSaved / goal.target) * 100, 100) : 0;
           const completed = pct >= 100;
-          const remaining = goal.target - goal.saved;
+          const remaining = goal.target - gSaved;
 
           // Deadline chip — goal.deadline is a Gregorian ISO day ("YYYY-MM-DD") coming from the Shamsi picker.
           // It is parsed as a local calendar day (new Date("YYYY-MM-DD") would be UTC and can slip a day).
@@ -9999,7 +10033,7 @@ function parseMoneyInput(value) {
               <div class="goal-head">
                 <div class="goal-head-main">
                   <div class="goal-title">${escapeHtml(goal.title)}</div>
-                  <div class="goal-amounts"><strong>${formatMoney(goal.saved)}</strong><span>از ${formatMoney(goal.target)}</span></div>
+                  <div class="goal-amounts"><strong>${formatMoney(gSaved)}</strong><span>از ${formatMoney(goal.target)}</span></div>
                 </div>
                 <button type="button" class="delete-btn" data-delete-goal="${goal.id}" aria-label="حذف هدف">
                   <i class="fa-solid fa-trash"></i>
@@ -10011,11 +10045,7 @@ function parseMoneyInput(value) {
                 <span><strong>${formatPercent(pct, 1)}</strong> تکمیل</span>
                 <span>${completed ? '' : `${formatMoney(remaining)} باقی‌مانده`}</span>
               </div>
-              ${completed ? '<div class="goal-done-badge"><i class="fa-solid fa-circle-check"></i> هدف تکمیل شد</div>' : `
-              <div class="goal-actions">
-                <input class="input" type="number" data-goal-amount="${goal.id}" placeholder="مبلغ اضافه کن">
-                <button class="add-btn" type="button" data-add-to-goal="${goal.id}">اضافه کن</button>
-              </div>`}
+              ${goal.spent ? '<div class="goal-done-badge"><i class="fa-solid fa-circle-check"></i> هدف تکمیل شد</div>' : goalActionsHtml(goal, completed)}
             </article>
           `;
         }).join('');
@@ -10783,6 +10813,7 @@ function renderCalendarView() {
           ...(loanDefaultAccount() ? { accountId: loanDefaultAccount().id } : {})
         });
         persistTransactions();
+        settleGoalShortfall(loanDefaultAccount() ? loanDefaultAccount().id : '', '', 'بابت قسط وام');
       }
 
       // How many installment payments of this loan are already in this Jalali month's transactions.
@@ -11415,6 +11446,49 @@ function renderCalendarView() {
         return { map, free: total - sum, total };
       }
 
+
+      // ── goals: money set aside inside an account (total balance never changes) ──
+      function goalAccKey(id) { return accountById(id) ? id : ''; }
+      function getGoalReserves() {
+        const m = new Map();
+        state.goals.forEach(g => (g.contribs || []).forEach(c => { const k = goalAccKey(c.accountId); m.set(k, (m.get(k) || 0) + c.amount); }));
+        return m;
+      }
+      function goalReservedTotal() { let s = 0; getGoalReserves().forEach(v => { s += v; }); return s; }
+      function getAvailable(id) {
+        const { map, free } = getAccountBalances();
+        return (id ? (map.get(id) || 0) : free) - (getGoalReserves().get(id || '') || 0);
+      }
+      function goalNet(g, accId) { return (g.contribs || []).filter(c => goalAccKey(c.accountId) === accId).reduce((s, c) => s + c.amount, 0); }
+      function syncGoalSaved(g) { g.saved = Math.max(0, (g.contribs || []).reduce((s, c) => s + c.amount, 0)); }
+      // reserve can't exceed what's really in the account: cut the shortfall from the goals (latest-funded first)
+      function settleGoalShortfall(accId, txId, note) {
+        accId = accId || '';
+        const { map, free } = getAccountBalances();
+        const bal = accId ? (map.get(accId) || 0) : free;
+        let cut = (getGoalReserves().get(accId) || 0) - Math.max(0, bal), total = 0;
+        if (cut <= 0) return 0;
+        const ts = g => Math.max(0, ...g.contribs.filter(c => goalAccKey(c.accountId) === accId && c.amount > 0).map(c => c.createdAt));
+        const gs = state.goals.filter(g => goalNet(g, accId) > 0).sort((a, b) => ts(b) - ts(a));
+        for (const g of gs) {
+          if (cut <= 0) break;
+          const take = Math.min(cut, goalNet(g, accId));
+          g.contribs.push({ id: uid(), amount: -take, accountId: accId, createdAt: Date.now(), txId: txId || '', note: note || '' });
+          syncGoalSaved(g); cut -= take; total += take;
+        }
+        if (total) { persistGoals(); alert(`${formatMoney(total)} از هدف‌ها کم شد، چون موجودی حساب برای رزرو کافی نبود.`); }
+        return total;
+      }
+      function undoGoalTx(txId) {
+        state.goals.forEach(g => {
+          const n = g.contribs.length;
+          g.contribs = g.contribs.filter(c => c.txId !== txId);
+          if (g.contribs.length !== n) syncGoalSaved(g);
+          if ((g.spentTxs || []).includes(txId)) { g.spent = false; g.spentTxs = []; }
+        });
+        persistGoals();
+      }
+
       // ── hero: account chips + balance switching ──
       function acctChipHtml(attr, id, icon, name, color, pressed, bank) {
         const ico = bank
@@ -11431,17 +11505,26 @@ function renderCalendarView() {
         const archived = isViewingArchive();
         if (archived) state.heroAccountId = null;
         const { map, free } = getAccountBalances();
+        const goalsRes = goalReservedTotal();
         let sel = state.heroAccountId;
-        if (sel === 'free' ? !state.accounts.length : (sel && !map.has(sel))) sel = state.heroAccountId = null;
+        if (sel === 'goals' ? !(goalsRes > 0) : sel === 'free' ? !state.accounts.length : (sel && !map.has(sel))) sel = state.heroAccountId = null;
 
         row.hidden = archived;
         let html = state.accounts.map(a => acctChipHtml('data-hero-acct', a.id, escapeHtml(a.icon), a.name, a.color, sel === a.id, accountBank(a))).join('');
         if (state.accounts.length && (Math.round(free) !== 0 || sel === 'free')) {
           html += acctChipHtml('data-hero-acct', 'free', '👛', 'بدون حساب', FREE_ACCOUNT_COLOR, sel === 'free');
         }
+        if (goalsRes > 0 && !archived) html += acctChipHtml('data-hero-acct', 'goals', '🎯', 'اهداف', '#18e6a6', sel === 'goals');
         html += `<button type="button" class="acct-chip acct-add" id="heroAddAccountBtn"><span class="acct-ico"><i class="fa-solid fa-plus"></i></span><span class="acct-name">${state.accounts.length ? 'کارت جدید' : 'افزودن کارت / حساب'}</span></button>`;
         row.innerHTML = html;
 
+        if (sel === 'goals') {
+          labelText.textContent = 'از موجودی کل، برای هدف‌ها';
+          icon.className = 'balance-emoji'; icon.textContent = '🎯'; icon.style.background = '#18e6a633';
+          amountEl.innerHTML = '<span>' + moneyNum(goalsRes) + '</span><small>تومان</small>';
+          amountEl.classList.remove('is-negative');
+          return;
+        }
         if (sel) {
           const a = sel === 'free' ? null : accountById(sel);
           const val = sel === 'free' ? free : map.get(sel);
@@ -11474,6 +11557,9 @@ function renderCalendarView() {
             box.innerHTML = `<div class="empty-state" style="padding:18px 12px"><i class="fa-solid fa-credit-card"></i><h4>هنوز حسابی تعریف نکردی</h4><p>برای هر کارت یا بانک یک حساب بساز تا موجودی هرکدوم رو جدا ببینی؛ موجودی کل همون مجموعشونه.</p></div>`;
           } else {
             const { map, free, total } = getAccountBalances();
+            const reservesMap = getGoalReserves();
+            const resLine = (id, b) => { const r = reservesMap.get(id) || 0; return r > 0 ? `<div class="acct-res"><span>برای هدف: <b>${formatMoney(r)}</b></span><span>قابل خرج: <b>${formatMoney(b - r)}</b></span></div>` : ''; };
+            const goalsTotal = goalReservedTotal();
             const rows = state.accounts.map(a => {
               const bal = map.get(a.id) || 0;
               return `
@@ -11491,7 +11577,7 @@ function renderCalendarView() {
                   <button class="edit-btn" type="button" data-acct-edit="${a.id}" aria-label="ویرایش حساب"><i class="fa-solid fa-pen-to-square"></i></button>
                   <button class="delete-btn" type="button" data-acct-del="${a.id}" aria-label="حذف حساب"><i class="fa-solid fa-trash"></i></button>
                 </div>
-                ${a.loanDefault ? `<div class="acct-tags"><span class="acct-tag"><i class="fa-solid fa-hand-holding-dollar"></i> پیش‌فرض پرداخت اقساط وام</span></div>` : ''}
+                ${resLine(a.id, bal)}${a.loanDefault ? `<div class="acct-tags"><span class="acct-tag"><i class="fa-solid fa-hand-holding-dollar"></i> پیش‌فرض پرداخت اقساط وام</span></div>` : ''}
               </div>`;
             }).join('');
             const freeRow = `
@@ -11500,8 +11586,9 @@ function renderCalendarView() {
                 <div class="acct-info"><div class="acct-title">بدون حساب</div><div class="acct-sub">به هیچ کارتی اختصاص داده نشده</div></div>
                 <div class="acct-bal ${free < 0 ? 'neg' : ''}">${formatMoney(free)}</div>
                 <div class="acct-actions" aria-hidden="true"></div>
+                ${resLine('', free)}
               </div>`;
-            box.innerHTML = `<div class="acct-list">${rows}${freeRow}<div class="acct-total"><span>موجودی کل</span><b>${formatMoney(total)}</b></div></div>`;
+            box.innerHTML = `<div class="acct-list">${rows}${freeRow}<div class="acct-total"><span>موجودی کل</span><b>${formatMoney(total)}</b></div>${goalsTotal > 0 ? `<div class="acct-total"><span>کنار گذاشته برای هدف‌ها</span><b>${formatMoney(goalsTotal)}</b></div><div class="acct-total"><span>قابل خرج</span><b>${formatMoney(total - goalsTotal)}</b></div>` : ''}</div>`;
           }
         }
         renderTransfersList();
@@ -11626,6 +11713,7 @@ function renderCalendarView() {
         const bal = getAccountBalances().map.get(id) || 0;
         if (!window.confirm(`حساب «${a.name}» حذف بشه؟\nموجودیش (${formatMoney(bal)}) به «بدون حساب» برمی‌گرده و تراکنش‌ها سر جاشون می‌مونن.`)) return;
         state.accounts = state.accounts.filter(x => x.id !== id);
+        settleGoalShortfall('', '', 'بابت حذف حساب');
         if (state.heroAccountId === id) state.heroAccountId = null;
         if (state.lastAccountId === id) { state.lastAccountId = ''; safeStorageSet(STORAGE_KEYS.lastAccount, ''); }
         persistAccounts(); renderAll();
@@ -11652,8 +11740,8 @@ function renderCalendarView() {
         if (from === to) { alert('مبدأ و مقصد باید فرق داشته باشن.'); return; }
         if (!(amount > 0)) { alert('مبلغ انتقال رو وارد کن.'); return; }
         const { map, free } = getAccountBalances();
-        const available = from ? (map.get(from) || 0) : free;
-        if (amount > available) { alert(`موجودی مبدأ (${formatMoney(Math.max(0, available))}) برای این مبلغ کافی نیست.`); return; }
+        const available = getAvailable(from);
+        if (amount > available) { alert(`قابل خرج مبدأ (${formatMoney(Math.max(0, available))}) برای این مبلغ کافی نیست. پول رزروشده برای هدف‌ها قابل انتقال نیست.`); return; }
         state.accountTransfers.unshift({ id: uid(), from, to, amount, createdAt: Date.now() });
         persistAccountTransfers();
         acctModalToggle('transferModal', false); renderAll();
@@ -11666,10 +11754,15 @@ function renderCalendarView() {
         const id = state.transactionAccount;
         const a = accountById(id);
         const bal = a ? (map.get(id) || 0) : free;
+        const avail = getAvailable(id);
         let text = `${a ? accountBalanceLabel(a) : 'موجودی بدون حساب'}: ${formatMoney(bal)}`;
+        if (avail < bal) text += ` · قابل خرج: ${formatMoney(avail)}`;
         let warn = false;
         const amt = parseMoneyInput(els.transactionAmount && els.transactionAmount.value);
-        if (state.transactionType === 'expense' && !state.editingTransactionId && amt > bal) { text += ' — این مبلغ از موجودی بیشتره'; warn = true; }
+        if (state.transactionType === 'expense' && !state.editingTransactionId && amt > avail) {
+          text += amt > bal ? ' — این مبلغ از موجودی بیشتره' : ' — این مبلغ از پول کنار گذاشته‌شده برای هدف‌ها هم برمی‌داره';
+          warn = true;
+        }
         hint.textContent = text; hint.classList.toggle('warn', warn);
       }
       function renderTxAccountField() {
@@ -11703,8 +11796,9 @@ function renderCalendarView() {
         const dl = t.closest('[data-acct-del]'); if (dl) { deleteAccount(dl.dataset.acctDel); return; }
         const td = t.closest('[data-transfer-del]');
         if (td) {
+          const trd = state.accountTransfers.find(x => x.id === td.dataset.transferDel);
           state.accountTransfers = state.accountTransfers.filter(x => x.id !== td.dataset.transferDel);
-          persistAccountTransfers(); renderAll(); return;
+          persistAccountTransfers(); if (trd) settleGoalShortfall(trd.to, '', 'بابت حذف انتقال'); renderAll(); return;
         }
         const tx = t.closest('[data-tx-acct]');
         if (tx) { state.transactionAccount = tx.dataset.txAcct; renderTxAccountField(); return; }
@@ -11730,6 +11824,9 @@ function renderCalendarView() {
           return;
         }
 
+        const goalEditId = state.editingTransactionId;
+        const goalPrevAcc = goalEditId ? ((state.transactions.find(t => t.id === goalEditId) || {}).accountId || '') : '';
+        let goalTxId = goalEditId;
         const validCategories = categoriesForCurrentType();
         const chosen = validCategories.find(c => c.key === state.transactionCategory) || validCategories[0] || state.categories[0];
         // Chosen date (Shamsi picker, stored as Gregorian ISO). Default = today.
@@ -11767,8 +11864,13 @@ function renderCalendarView() {
             alert('تاریخ تراکنش باید در ماه جاری باشه.');
             return;
           }
-          if (state.transactionType === 'expense' && accId && amount > (getAccountBalances().map.get(accId) || 0)) {
-            if (!window.confirm('موجودی این حساب از مبلغ تراکنش کمتره. با این حال ثبت بشه؟')) return;
+          if (state.transactionType === 'expense') {
+            const _b = getAccountBalances(), bal = accId ? (_b.map.get(accId) || 0) : _b.free, avail = getAvailable(accId);
+            if (accId && amount > bal) {
+              if (!window.confirm('موجودی این حساب از مبلغ تراکنش کمتره. با این حال ثبت بشه؟')) return;
+            } else if (amount > avail) {
+              if (!window.confirm(`قابل خرج این حساب (${formatMoney(Math.max(0, avail))}) برای این مبلغ کافی نیست. ${formatMoney(amount - Math.max(0, avail))} از پول کنار گذاشته‌شده برای هدف‌ها هم برداشته میشه. ثبت بشه؟`)) return;
+            }
           }
           const transaction = {
             id: uid(),
@@ -11781,11 +11883,15 @@ function renderCalendarView() {
           };
           if (accId) transaction.accountId = accId;
           state.transactions.unshift(transaction);
+          goalTxId = transaction.id;
         }
         if (!state.editingTransactionId || accId) { state.lastAccountId = accId; safeStorageSet(STORAGE_KEYS.lastAccount, accId); }
         // keep the stored list newest-first by real date, so a back-dated entry lands in its right place
         state.transactions.sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
         persistTransactions();
+        if (goalEditId) undoGoalTx(goalEditId);
+        settleGoalShortfall(accId, goalTxId, 'بابت تراکنش');
+        if (goalEditId && goalPrevAcc !== accId) settleGoalShortfall(goalPrevAcc, goalTxId, 'بابت ویرایش تراکنش');
         resetTransactionForm();
         renderAll();
         closeModal();
@@ -11937,6 +12043,7 @@ function renderCalendarView() {
           title,
           target,
           saved: 0,
+          contribs: [], spent: false, spentTxs: [],
           deadline,
           createdAt: Date.now(),
           color: ['#6a5cff', '#00d2ff', '#ff3cac', '#18e6a6'][state.goals.length % 4]
@@ -11949,23 +12056,71 @@ function renderCalendarView() {
         jdRefreshAll();
       }
 
-      function addToGoal(goalId, amount) {
-        const value = Math.max(0, parseMoneyInput(amount));
-        if (!value) {
-          alert('مبلغ معتبر وارد کن.');
-          return;
-        }
+      function addToGoal(goalId, amount, accId) {
+        let value = Math.max(0, parseMoneyInput(amount));
+        if (!value) { alert('مبلغ معتبر وارد کن.'); return; }
         const goal = state.goals.find(g => g.id === goalId);
-        if (!goal) return;
-        goal.saved = Math.min(goal.target, goal.saved + value);
+        if (!goal || goal.spent) return;
+        accId = accountById(accId) ? accId : '';
+        value = Math.min(value, goal.target - goal.saved);
+        if (value <= 0) return;
+        const avail = getAvailable(accId);
+        if (value > avail) { alert(`قابل خرج ${accId ? accountById(accId).name : 'بدون حساب'} (${formatMoney(Math.max(0, avail))}) برای این مبلغ کافی نیست.`); return; }
+        goal.contribs.push({ id: uid(), amount: value, accountId: accId, createdAt: Date.now(), txId: '', note: '' });
+        goal.lastAcc = accId;
+        syncGoalSaved(goal);
         persistGoals();
-        renderGoals();
+        renderAll();
+      }
+
+      function withdrawFromGoal(goalId, amount) {
+        const g = state.goals.find(x => x.id === goalId); if (!g || g.spent) return;
+        const v = Math.max(0, parseMoneyInput(amount));
+        if (!v) { alert('مبلغ معتبر وارد کن.'); return; }
+        if (v > g.saved) { alert(`فقط ${formatMoney(g.saved)} توی این هدف هست.`); return; }
+        let left = v;
+        [...new Set(g.contribs.map(c => goalAccKey(c.accountId)))].reverse().forEach(k => {
+          const take = Math.min(left, goalNet(g, k));
+          if (take > 0) { g.contribs.push({ id: uid(), amount: -take, accountId: k, createdAt: Date.now(), txId: '', note: 'برداشت' }); left -= take; }
+        });
+        syncGoalSaved(g); persistGoals(); renderAll();
+      }
+
+      // picks the expense category whose keyword (longest match) appears in the goal title
+      function guessGoalCategoryKey(title) {
+        const text = normFa(title);
+        let best = null, bestLen = 0;
+        for (const [key, kws] of Object.entries(CATEGORY_KEYWORDS)) {
+          const c = resolveKeywordCategory(key);
+          if (!c || c.type !== 'expense') continue;
+          for (const kw of kws) { const len = kwScore(kw); if (len > bestLen && kwMatch(text, kw)) { best = c.key; bestLen = len; } }
+        }
+        const shop = state.categories.find(c => c.key === 'shopping' && c.type === 'expense');
+        return best || (shop ? shop.key : fallbackCategoryKey('expense'));
+      }
+
+      function spendGoal(goalId) {
+        const g = state.goals.find(x => x.id === goalId); if (!g || g.spent || g.saved <= 0) return;
+        /* registers directly, no confirm */
+        const cat = guessGoalCategoryKey(g.title); g.spentTxs = [];
+        [...new Set(g.contribs.map(c => goalAccKey(c.accountId)))].forEach(k => {
+          const amt = goalNet(g, k); if (amt <= 0) return;
+          const tx = { id: uid(), amount: amt, note: g.title, category: cat, type: 'expense', createdAt: Date.now() };
+          if (k) tx.accountId = k;
+          state.transactions.unshift(tx);
+          g.contribs.push({ id: uid(), amount: -amt, accountId: k, createdAt: Date.now(), txId: tx.id, note: 'خرج هدف' });
+          g.spentTxs.push(tx.id);
+        });
+        g.spent = true; syncGoalSaved(g);
+        state.transactions.sort((x, y) => Number(y.createdAt || 0) - Number(x.createdAt || 0));
+        persistTransactions(); persistGoals(); renderAll();
       }
 
       function deleteTransaction(id) {
         const removed = state.transactions.find(t => t.id === id);
         state.transactions = state.transactions.filter(t => t.id !== id);
         persistTransactions();
+        if (removed) { undoGoalTx(id); if (removed.type === 'income') settleGoalShortfall(removed.accountId || '', '', 'بابت حذف تراکنش'); }
         // deleting a loan installment payment un-pays that installment, so counter and ledger stay in step
         // (this also re-enables «ثبت پرداخت بعدی» once no payment is left for the month)
         if (removed && removed.loanId) {
@@ -12003,9 +12158,11 @@ function renderCalendarView() {
       }
 
       function deleteGoal(id) {
+        const _g = state.goals.find(g => g.id === id);
+        if (_g && _g.saved > 0 && !window.confirm('پول کنار گذاشته‌شده برای این هدف آزاد میشه. حذف بشه؟')) return;
         state.goals = state.goals.filter(g => g.id !== id);
         persistGoals();
-        renderGoals();
+        renderAll();
       }
 
       function openResetConfirm() {
@@ -12252,10 +12409,18 @@ function renderCalendarView() {
           if (addBtn) {
             const id = addBtn.dataset.addToGoal;
             const input = els.goalsContainer.querySelector(`[data-goal-amount="${id}"]`);
-            addToGoal(id, input ? input.value : 0);
-            if (input) input.value = '';
+            const sel = els.goalsContainer.querySelector(`[data-goal-acct="${id}"]`);
+            addToGoal(id, input ? input.value : 0, sel ? sel.value : '');
             return;
           }
+          const wBtn = e.target.closest('[data-withdraw-goal]');
+          if (wBtn) {
+            const input = els.goalsContainer.querySelector(`[data-goal-amount="${wBtn.dataset.withdrawGoal}"]`);
+            withdrawFromGoal(wBtn.dataset.withdrawGoal, input ? input.value : 0);
+            return;
+          }
+          const sBtn = e.target.closest('[data-spend-goal]');
+          if (sBtn) { spendGoal(sBtn.dataset.spendGoal); return; }
           const delBtn = e.target.closest('[data-delete-goal]');
           if (delBtn) {
             deleteGoal(delBtn.dataset.deleteGoal);
@@ -12427,6 +12592,54 @@ function renderCalendarView() {
         income:      ['حقوق','پورسانت','فریلنس','پروژه','سود','اجاره دریافتی','کارمزد']
       };
 
+      CATEGORY_KEYWORDS.shopping.push('ماشین', 'خودرو', 'گوشی', 'لپ تاپ', 'کامپیوتر', 'ساعت', 'طلا', 'موتور', 'دوچرخه', 'تلویزیون', 'یخچال', 'ماشین لباسشویی');
+      CATEGORY_KEYWORDS.entertainment.push('سفر', 'مسافرت', 'تور', 'تعطیلات', 'کیش', 'شمال', 'ترکیه', 'دبی', 'شمال', 'ماه عسل');
+      CATEGORY_KEYWORDS.home.push('رهن', 'ودیعه', 'جهیزیه', 'وام مسکن', 'بازسازی', 'دکوراسیون');
+      CATEGORY_KEYWORDS.education.push('کلاس', 'کنکور', 'دوره', 'ارشد', 'دکتری');
+      CATEGORY_KEYWORDS.health.push('جراحی', 'درمان', 'ارتودنسی', 'ایمپلنت');
+
+
+      // normalizes Persian/Arabic letters, half-spaces and common spoken forms so "خونه" matches "خانه"
+      function normFa(t) {
+        return String(t || '').toLowerCase().replace(/ي/g, 'ی').replace(/ك/g, 'ک').replace(/ـ/g, '').replace(/\u200c/g, ' ')
+          .replace(/خونه/g, 'خانه').replace(/دندون/g, 'دندان').replace(/مهمونی/g, 'مهمانی').replace(/سلمونی/g, 'سلمانی')
+          .replace(/موبایل/g, 'موبایل').replace(/\s+/g, ' ').trim();
+      }
+      // keyword groups don't always match the app's real category keys (fun/salary) or may have no category at all
+      const _GROUP_CAT = {
+        entertainment: { keys: ['fun', 'entertainment'], names: ['سرگرمی', 'تفریح'] },
+        income: { keys: ['salary', 'income'], names: ['حقوق', 'درآمد'] },
+        home: { keys: ['home'], names: ['خانه', 'منزل', 'مسکن'] },
+        health: { keys: ['health'], names: ['سلامت', 'درمان', 'بهداشت'] },
+        education: { keys: ['education'], names: ['آموزش', 'تحصیل'] },
+        personal: { keys: ['personal'], names: ['شخصی', 'زیبایی'] }
+      };
+      function resolveKeywordCategory(group) {
+        const g = _GROUP_CAT[group] || { keys: [group], names: [] };
+        for (const k of g.keys) { const c = categoryByKey(k); if (c) return c; }
+        return state.categories.find(c => g.names.some(n => normFa(c.name).includes(normFa(n)))) || null;
+      }
+      // generic words ("خرید") rank below specific ones ("خانه") on ties
+      function kwScore(kw) { return normFa(kw).length - (['خرید', 'شاپ', 'shop', 'store', 'مال', 'بازار'].includes(kw) ? 3 : 0); }
+      function kwMatch(text, kw) {
+        const k = normFa(kw);
+        if (text.includes(k)) return true;
+        const ks = k.replace(/ /g, '');
+        return ks.length >= 4 && text.replace(/ /g, '').includes(ks);
+      }
+      const _extraKeywords = {
+        food: ['خوراکی', 'ناهار', 'نهار', 'صبحانه', 'شام خوری', 'شام بیرون', 'همبرگر', 'برگر', 'قهوه', 'چای', 'شیرینی', 'میوه', 'سوپرمارکت', 'هایپر', 'نوشابه', 'جوجه', 'چلوکباب', 'کافه', 'اسنپ فود', 'ناهارخوری'],
+        transport: ['تپسی', 'tapsi', 'tap30', 'آژانس', 'تاکسی اینترنتی', 'قطار', 'پرواز', 'هواپیما', 'عوارضی', 'عوارض', 'کارواش', 'لاستیک', 'روغن موتور', 'بیمه بدنه', 'بیمه شخص ثالث', 'سرویس ماشین', 'مترو', 'کارت بلیط'],
+        health: ['دوا', 'قرص', 'عینک', 'سونوگرافی', 'رادیولوژی', 'فیزیوتراپی', 'روانشناس', 'واکسن', 'درمانگاه', 'بیمه تکمیلی', 'لنز', 'مکمل', 'ویتامین'],
+        entertainment: ['فیلم', 'سریال', 'پارک', 'شهربازی', 'پیک نیک', 'گردش', 'مهمانی', 'تفریح', 'هتل', 'اقامتگاه', 'کمپ', 'ویلا', 'پلی استیشن', 'نت فلیکس', 'تولد', 'رستوران گردی', 'کوهنوردی', 'استخر', 'سرگرمی'],
+        education: ['دفتر', 'خودکار', 'لوازم تحریر', 'شهریه', 'ترم', 'پایان نامه', 'تحصیل', 'آموزشگاه', 'کارگاه', 'ورکشاپ', 'وبینار', 'کلاس زبان', 'اپلای', 'آزمون'],
+        shopping: ['خرید', 'گوشی', 'تلفن همراه', 'لب تاپ', 'تبلت', 'هدفون', 'هندزفری', 'کتونی', 'کیف', 'مانتو', 'پیراهن', 'شلوار', 'جواهر', 'انگشتر', 'گردنبند', 'اتومبیل', 'پراید', 'پژو', 'سمند', 'کنسول', 'دوربین', 'مانیتور', 'ماشین ظرفشویی', 'جارو برقی', 'مبلمان'],
+        home: ['خانه', 'منزل', 'کرایه خانه', 'پیش پرداخت', 'شارژ ساختمان', 'آشپزخانه', 'فرش', 'پرده', 'کمد', 'لوازم خانگی', 'نظافتچی', 'لوله کشی', 'کولر', 'بخاری', 'پکیج', 'آپارتمان', 'مسکن', 'ملک', 'اتاق', 'کابینت', 'نقاشی ساختمان', 'سرویس بهداشتی'],
+        personal: ['سلمانی', 'پیرایش', 'اصلاح', 'مانیکور', 'ماساژ', 'سالن', 'شامپو', 'ادکلن', 'لیزر', 'کاشت مو', 'مدل مو', 'رنگ مو', 'ابرو', 'پاکسازی پوست', 'مربی', 'کلاس ورزشی', 'استخر شنا'],
+        income: ['عیدی', 'پاداش', 'کمک هزینه', 'بازگشت وجه', 'دستمزد', 'درآمد', 'فروش', 'سود سپرده', 'کار اضافه', 'اضافه کاری', 'حق مأموریت', 'حق ماموریت']
+      };
+      Object.entries(_extraKeywords).forEach(([k, arr]) => { CATEGORY_KEYWORDS[k] = Array.from(new Set((CATEGORY_KEYWORDS[k] || []).concat(arr))); });
+
       let _aiSuggestTimer = null;
       let _aiSuggestedCategory = null;
 
@@ -12435,14 +12648,14 @@ function renderCalendarView() {
           if (els.aiCatSuggestion) els.aiCatSuggestion.classList.remove('visible');
           return;
         }
-        const lower = note.trim().toLowerCase();
+        const lower = normFa(note);
         let bestCat = null;
         let bestScore = 0;
 
         for (const [catKey, keywords] of Object.entries(CATEGORY_KEYWORDS)) {
           for (const kw of keywords) {
-            if (lower.includes(kw.toLowerCase())) {
-              const score = kw.length; // longer keyword = more specific = higher score
+            if (kwMatch(lower, kw)) {
+              const score = kwScore(kw); // longer keyword = more specific = higher score
               if (score > bestScore) {
                 bestScore = score;
                 bestCat = catKey;
@@ -12452,7 +12665,7 @@ function renderCalendarView() {
         }
 
         if (bestCat) {
-          const cat = categoryByKey(bestCat) || state.categories.find(c => c.key === bestCat);
+          const cat = resolveKeywordCategory(bestCat);
           if (cat) {
             _aiSuggestedCategory = cat.key;
             if (els.aiCatSuggestionName) els.aiCatSuggestionName.textContent = `${cat.emoji} ${cat.name}`;
