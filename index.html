@@ -2466,6 +2466,7 @@
     .health-factors{
       display:grid;
       grid-template-columns:1fr 1fr;
+      grid-auto-rows:1fr;
       gap:8px;
       margin-top:16px;
     }
@@ -8571,64 +8572,78 @@ function parseMoneyInput(value) {
       }
 
       // ══ HEALTH SCORE ═══════════════════════════════════════════
+      // Health score v2 — judged on the projected month-end, not on "spent so far", so it
+      // doesn't decay just because the month goes by. Installments are fixed obligations:
+      // they are measured in their own factor (debt burden) and kept out of the
+      // everyday-spending factors. Tunables live in HS_CFG.
+      const HS_CFG = {
+        savingsFull: 0.20,                 // projected savings rate that earns full marks
+        flexFull: 0.75, flexZero: 1.05,    // everyday spending ÷ (income − installments)
+        burdenFull: 0.25, burdenZero: 0.50 // installments ÷ income
+      };
       function calcHealthScore(snap) {
-        const income  = snap.currentIncomeTotal;
-        const expense = snap.currentExpenseTotal;
-        const hasTransactions = income > 0 || expense > 0;
+        const sf = snap.smartForecast || {};
+        const clamp01 = x => Math.max(0, Math.min(1, x));
+        const hasTx = snap.currentIncomeTotal > 0 || snap.currentExpenseTotal > 0;
 
-        // Factor 1: Savings rate (0-35pts) — only meaningful when income > 0
-        let savingsScore = null;
-        if (income > 0) {
-          const savingsRate = Math.max(0, (income - expense) / income);
-          savingsScore = Math.round(Math.min(savingsRate * 2, 1) * 35);
+        // expected monthly income: this month's, or the recent average if it hasn't arrived yet
+        const prevIncomes = [];
+        for (let off = -1; off >= -3; off--) {
+          const r = getMonthRange(off, snap.now);
+          const v = sumTransactions(transactionsInRange(r.start, r.end, 'income'));
+          if (v > 0) prevIncomes.push(v);
+        }
+        const prevAvgIncome = prevIncomes.length ? prevIncomes.reduce((x, y) => x + y, 0) / prevIncomes.length : 0;
+        const incomeRef = Math.max(snap.currentIncomeTotal, prevAvgIncome);
+
+        const fixedPaid = Number(sf.fixedPaid || 0);
+        const fixedPlan = Number(sf.fixedPlan || 0);
+        const flexSoFar = Math.max(0, snap.currentExpenseTotal - fixedPaid);
+        const flexProj = flexSoFar + Number(sf.varRate || 0) * snap.remainingDays;
+        const confident = sf.method === 'history' || snap.daysPassed >= 5;
+
+        const f = [
+          { key: 'savings', name: 'پس‌انداز', max: 35, color: '#18e6a6', score: null, na: '' },
+          { key: 'flex',    name: 'کنترل هزینه‌ها',       max: 30, color: '#6a5cff', score: null, na: '' },
+          { key: 'burden',  name: 'بار اقساط',           max: 20, color: '#ffb84d', score: null, na: 'بدون قسط' },
+          { key: 'trend',   name: 'روند هزینه',          max: 15, color: '#00d2ff', score: null, na: 'نیاز به سابقه' }
+        ];
+        const info = { incomeRef, fixedPlan, flexProj, confident, savingsRate: null, flexShare: null, disposable: null, burden: null, trendDelta: null };
+
+        if (hasTx && incomeRef > 0) {
+          if (confident) {
+            const totalProj = fixedPlan + flexProj;
+            info.savingsRate = (incomeRef - totalProj) / incomeRef;
+            f[0].score = Math.round(f[0].max * clamp01(info.savingsRate / HS_CFG.savingsFull));
+
+            info.disposable = incomeRef - fixedPlan;
+            if (info.disposable <= 0) { f[1].score = 0; info.flexShare = Infinity; }
+            else {
+              info.flexShare = flexProj / info.disposable;
+              f[1].score = Math.round(f[1].max * clamp01((HS_CFG.flexZero - info.flexShare) / (HS_CFG.flexZero - HS_CFG.flexFull)));
+            }
+          }
+          if (fixedPlan > 0) {
+            info.burden = fixedPlan / incomeRef;
+            f[2].score = Math.round(f[2].max * clamp01((HS_CFG.burdenZero - info.burden) / (HS_CFG.burdenZero - HS_CFG.burdenFull)));
+          }
+          if (sf.method === 'history' && snap.daysPassed >= 5 && sf.varRate > 0) {
+            const limit = (snap.currentIncomeTotal || snap.currentExpenseTotal) * SF_BIG_PURCHASE_SHARE;
+            const regular = snap.currentExpenses.filter(t => !isFixedObligation(t) && Number(t.amount || 0) < limit)
+              .reduce((x, t) => x + Number(t.amount || 0), 0);
+            info.trendDelta = ((regular / snap.daysPassed) - sf.varRate) / sf.varRate * 100;
+            const d = info.trendDelta;
+            f[3].score = d <= -10 ? 15 : d <= 5 ? 11 : d <= 20 ? 6 : 2;
+          }
         }
 
-        // Factor 2: Budget adherence (0-35pts) — only when budgetBase > 0 and has data
-        const budgetBase = Math.max(0, activeInitialBalance() + income);
-        let budgetScore = null;
-        if (budgetBase > 0 && hasTransactions) {
-          const usedPct = expense / budgetBase;
-          if (usedPct >= 1)       budgetScore = 0;
-          else if (usedPct >= .9) budgetScore = 8;
-          else if (usedPct >= .8) budgetScore = 18;
-          else if (usedPct >= .6) budgetScore = 28;
-          else                    budgetScore = 35;
-        }
-
-        // Factor 3: Expense trend (0-30pts)
-        // null        → no current expenses either → truly no data
-        // baseline 15 → first month recording (no prev to compare)
-        // calculated  → prev month has data
-        let trendScore = null;
-        let trendIsBaseline = false;
-        if (snap.prevExpenseTotal > 0) {
-          const delta = snap.diffPct;
-          if (delta <= -20)      trendScore = 30;
-          else if (delta <= -5)  trendScore = 24;
-          else if (delta <= 5)   trendScore = 18;
-          else if (delta <= 20)  trendScore = 10;
-          else                   trendScore = 4;
-        } else if (expense > 0) {
-          trendScore = 15;
-          trendIsBaseline = true;
-        }
-
-        // Total: proportional across available (non-null) factors only
-        const hasData = [savingsScore, budgetScore, trendScore].some(s => s !== null);
-        let total = null;
-        if (hasData) {
-          const earned  = (savingsScore ?? 0) + (budgetScore ?? 0) + (trendScore ?? 0);
-          const maxAvail = (savingsScore !== null ? 35 : 0)
-                         + (budgetScore  !== null ? 35 : 0)
-                         + (trendScore   !== null ? 30 : 0);
-          total = maxAvail > 0 ? Math.round((earned / maxAvail) * 100) : null;
-        }
-
-        return {
-          total, hasData,
-          savingsScore, budgetScore, trendScore, trendIsBaseline,
-          savingsRate: income > 0 ? (income - expense) / income : null
-        };
+        // total: proportional across the factors that have data
+        const live = f.filter(x => x.score !== null);
+        const hasData = live.length > 0;
+        const total = hasData
+          ? Math.round(live.reduce((x, y) => x + y.score, 0) / live.reduce((x, y) => x + y.max, 0) * 100)
+          : null;
+        return { total, hasData, factors: f, hasTx, ...info };
       }
 
       function healthLabel(score) {
@@ -8650,7 +8665,7 @@ function parseMoneyInput(value) {
 
         const snap   = buildFinancialSnapshot(new Date());
         const scores = calcHealthScore(snap);
-        const { total, hasData, savingsScore, budgetScore, trendScore, trendIsBaseline } = scores;
+        const { total, hasData } = scores;
 
         if (dateEl) {
           const { jy, jm } = getJalaliDateParts(new Date());
@@ -8717,22 +8732,15 @@ function parseMoneyInput(value) {
         }
 
         // ── factor bars ──
-        const factors = [
-          { name: 'نسبت پس‌انداز', score: savingsScore, max: 35, color: '#18e6a6' },
-          { name: 'رعایت بودجه',   score: budgetScore,  max: 35, color: '#6a5cff' },
-          { name: 'روند هزینه',    score: trendScore,   max: 30, color: '#00d2ff' },
-        ];
+        const factors = scores.factors;
         if (factorsEl) {
-          factorsEl.style.gridTemplateColumns = 'repeat(3,1fr)';
+          factorsEl.style.gridTemplateColumns = 'repeat(2,1fr)';
           factorsEl.innerHTML = factors.map(f => {
-            const noData    = f.score === null;
-            const isBase    = f.name === 'روند هزینه' && trendIsBaseline;
-            const pct       = noData ? 0 : (f.score / f.max) * 100;
+            const noData = f.score === null;
+            const pct = noData ? 0 : (f.score / f.max) * 100;
             const scoreLabel = noData
-              ? `<span style="color:var(--muted)">--/${toPersianNumber(f.max)}</span>`
-              : isBase
-                ? `<span style="color:var(--muted);font-size:.75rem">اولین ماه</span>`
-                : `<span class="health-factor-score" style="color:${f.color}">${toPersianNumber(f.score)}/${toPersianNumber(f.max)}</span>`;
+              ? `<span style="color:var(--muted);font-size:.75rem">${f.na || '--'}</span>`
+              : `<span class="health-factor-score" style="color:${f.color}">${toPersianNumber(f.score)}/${toPersianNumber(f.max)}</span>`;
             return `
             <div class="health-factor">
               <div class="health-factor-head">
@@ -8740,7 +8748,7 @@ function parseMoneyInput(value) {
                 ${scoreLabel}
               </div>
               <div class="health-factor-bar">
-                <div class="health-factor-fill" style="width:0%;background:${noData ? 'rgba(255,255,255,.15)' : f.color};opacity:${isBase ? '.45' : '1'}" data-w="${pct}"></div>
+                <div class="health-factor-fill" style="width:0%;background:${noData ? 'rgba(255,255,255,.15)' : f.color}" data-w="${pct}"></div>
               </div>
             </div>`;
           }).join('');
@@ -8753,32 +8761,33 @@ function parseMoneyInput(value) {
 
         // ── tips ──
         const tips = [];
-        const budgetBase = Math.max(0, activeInitialBalance() + snap.currentIncomeTotal);
-
-        if (snap.currentIncomeTotal === 0 && snap.currentExpenseTotal === 0) {
+        const pctFa = x => toPersianNumber(Math.round(x * 100));
+        const [fSav, fFlex, fBurden, fTrend] = scores.factors;
+        if (!scores.hasTx) {
           tips.push({ type:'warn', icon:'fa-circle-info', text:'هنوز تراکنشی ثبت نشده. برای محاسبه دقیق‌تر، درآمد و هزینه‌هات رو ثبت کن.' });
+        } else if (!scores.hasData) {
+          tips.push({ type:'warn', icon:'fa-circle-info', text: scores.incomeRef > 0
+            ? 'برای پیش‌بینی آخر ماه چند روز ثبت هزینه لازمه. بعد از ۵ روز امتیاز کامل میشه.'
+            : 'برای محاسبه سلامت مالی، درآمدت رو هم ثبت کن.' });
         } else {
-          if (savingsScore !== null) {
-            if (savingsScore >= 28)
-              tips.push({ type:'good', icon:'fa-circle-check', text:'نسبت پس‌انداز خوبیه. ادامه بده!' });
-            else if (snap.currentIncomeTotal > 0)
-              tips.push({ type:'bad', icon:'fa-circle-exclamation', text:`هزینه‌هات ${toPersianNumber(Math.round((snap.currentExpenseTotal/snap.currentIncomeTotal)*100))}٪ درآمدته. سعی کن زیر ۷۰٪ نگه داری.` });
+          if (fSav.score !== null) {
+            const r = scores.savingsRate;
+            if (r < 0) tips.push({ type:'bad', icon:'fa-circle-exclamation', text:`با روند فعلی، آخر ماه حدود ${formatMoney(Math.round(-r * scores.incomeRef))} بیشتر از درآمدت خرج میشه.` });
+            else if (fSav.score >= 28) tips.push({ type:'good', icon:'fa-circle-check', text:`طبق پیش‌بینی آخر ماه حدود ${pctFa(r)}٪ از درآمدت پس‌انداز میشه. ادامه بده!` });
+            else tips.push({ type:'warn', icon:'fa-triangle-exclamation', text:`پس‌انداز پیش‌بینی‌شده‌ی این ماه ${pctFa(r)}٪ درآمدته. هدف خوب حدود ${pctFa(HS_CFG.savingsFull)}٪ هست.` });
           }
-
-          if (budgetScore !== null) {
-            if (budgetScore >= 28)
-              tips.push({ type:'good', icon:'fa-circle-check', text:'بودجه‌ات رو خوب کنترل کردی.' });
-            else if (budgetBase > 0)
-              tips.push({ type:'warn', icon:'fa-triangle-exclamation', text:`بیش از ${toPersianNumber(Math.round((snap.currentExpenseTotal/budgetBase)*100))}٪ بودجه مصرف شده. مراقب هزینه‌های غیرضروری باش.` });
+          if (fFlex.score !== null) {
+            if (scores.disposable <= 0) tips.push({ type:'bad', icon:'fa-circle-exclamation', text:'اقساط ماهانه‌ت از درآمدت کمتر نیست؛ پولی برای هزینه‌های جاری نمی‌مونه.' });
+            else if (fFlex.score >= 24) tips.push({ type:'good', icon:'fa-circle-check', text:'هزینه‌های روزمره‌ت رو خوب کنترل کردی.' });
+            else tips.push({ type:'warn', icon:'fa-triangle-exclamation', text:`هزینه‌های جاری (بدون اقساط) حدود ${pctFa(scores.flexShare)}٪ پولِ بعد از اقساط رو مصرف می‌کنه.` });
           }
-
-          if (trendScore !== null) {
-            if (trendIsBaseline)
-              tips.push({ type:'warn', icon:'fa-clock', text:'اولین ماه ثبت هزینه‌ست. از ماه بعد روند مقایسه‌ای محاسبه می‌شه.' });
-            else if (trendScore >= 24)
-              tips.push({ type:'good', icon:'fa-arrow-trend-down', text:'هزینه‌هات نسبت به ماه قبل کمتر شده. عالی!' });
-            else if (trendScore <= 8)
-              tips.push({ type:'bad', icon:'fa-arrow-trend-up', text:`هزینه‌هات ${toPersianNumber(Math.round(snap.diffPct))}٪ بیشتر از ماه قبله. بررسی کن کجا زیاده‌روی شده.` });
+          if (fBurden.score !== null) {
+            if (scores.burden > HS_CFG.burdenFull + 0.1) tips.push({ type: scores.burden >= HS_CFG.burdenZero ? 'bad' : 'warn', icon:'fa-hand-holding-dollar', text:`اقساط ${pctFa(scores.burden)}٪ درآمدته. حد مطمئن حدود ${pctFa(HS_CFG.burdenFull)}٪ هست.` });
+            else tips.push({ type:'good', icon:'fa-circle-check', text:'بار اقساطت نسبت به درآمد سبکه.' });
+          }
+          if (fTrend.score !== null) {
+            if (scores.trendDelta > 20) tips.push({ type:'bad', icon:'fa-arrow-trend-up', text:`خرج روزانه‌ت ${toPersianNumber(Math.round(scores.trendDelta))}٪ بیشتر از معمول ماه‌های قبله.` });
+            else if (scores.trendDelta <= -10) tips.push({ type:'good', icon:'fa-arrow-trend-down', text:'خرج روزانه‌ت از معمول ماه‌های قبل کمتره. عالی!' });
           }
         }
 
